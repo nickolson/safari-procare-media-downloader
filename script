@@ -1,0 +1,703 @@
+(async () => {
+    /*
+     * ============================================================
+     * PROCARE AUTOMATIC MEDIA DOWNLOADER
+     * ============================================================
+     *
+     * Downloads photos and videos for the currently selected date,
+     * then moves backward one day and repeats.
+     *
+     * The user is prompted for how many days to process.
+     *
+     * Maximum: 365 days
+     *
+     * Photos:
+     *   YYYY-MM-DD_<photo-id>.jpg
+     *
+     * Videos:
+     *   YYYY-MM-DD_<attachment-id>.mp4
+     *
+     * ============================================================
+     */
+
+
+    // ============================================================
+    // CONFIGURATION
+    // ============================================================
+
+    const MAX_DAYS = 365;
+
+    const DOWNLOAD_DELAY_MS = 500;
+
+    const GALLERY_SETTLE_MS = 1500;
+
+    const DATE_CHANGE_TIMEOUT_MS = 10000;
+
+    const POLL_INTERVAL_MS = 200;
+
+    const DATE_SELECTOR =
+        '[data-cy="date-filter-date-picker-title"]';
+
+    const PREVIOUS_DAY_SELECTOR =
+        '[data-testid="datepicker-left-arrow"]';
+
+    const MEDIA_SELECTOR =
+        '.gallery__item-download';
+
+
+    // ============================================================
+    // ASK USER HOW MANY DAYS TO DOWNLOAD
+    // ============================================================
+
+    let daysToDownload;
+
+    while (true) {
+        const answer = prompt(
+            `How many days back would you like to download?\n\n` +
+            `Enter a number from 1 to ${MAX_DAYS}.\n\n` +
+            `Example: 30 = download the current date plus the ` +
+            `previous 29 days.`
+        );
+
+
+        /*
+         * User clicked Cancel.
+         */
+        if (answer === null) {
+            console.log(
+                'Download cancelled by user.'
+            );
+            return;
+        }
+        const value =
+            Number(answer.trim());
+
+
+        /*
+         * Validate input.
+         */
+        if (
+            Number.isInteger(value) &&
+            value >= 1 &&
+            value <= MAX_DAYS
+        ) {
+            daysToDownload = value;
+            break;
+        }
+        alert(
+            `Please enter a whole number from 1 to ${MAX_DAYS}.`
+        );
+    }
+
+
+    // ============================================================
+    // UTILITY FUNCTIONS
+    // ============================================================
+
+    function sleep(ms) {
+        return new Promise(resolve =>
+            setTimeout(resolve, ms)
+        );
+    }
+    function getDisplayedDateText() {
+        const element =
+            document.querySelector(DATE_SELECTOR);
+        if (!element) {
+            throw new Error(
+                'Could not find Procare date display.'
+            );
+        }
+        return element.textContent.trim();
+    }
+
+
+    function formatDate(dateText) {
+        /*
+         * Example:
+         *
+         *   Aug 21, 2026
+         *
+         * becomes:
+         *
+         *   2026-08-21
+         */
+        const match =
+            dateText.match(
+                /^([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})$/
+            );
+        if (!match) {
+            throw new Error(
+                `Could not parse date: "${dateText}"`
+            );
+        }
+        const [, monthName, day, year] =
+            match;
+        const months = {
+            Jan: '01',
+            Feb: '02',
+            Mar: '03',
+            Apr: '04',
+            May: '05',
+            Jun: '06',
+            Jul: '07',
+            Aug: '08',
+            Sep: '09',
+            Oct: '10',
+            Nov: '11',
+            Dec: '12'
+        };
+        const month =
+            months[
+                monthName.substring(0, 3)
+            ];
+
+
+        if (!month) {
+            throw new Error(
+                `Unknown month: "${monthName}"`
+            );
+        }
+        return (
+            `${year}-${month}-` +
+            `${String(day).padStart(2, '0')}`
+        );
+    }
+
+
+    // ============================================================
+    // WAIT FOR DATE TO CHANGE
+    // ============================================================
+
+    async function waitForDateChange(
+        oldDateText
+    ) {
+        const startTime =
+            Date.now();
+        while (
+            Date.now() - startTime <
+            DATE_CHANGE_TIMEOUT_MS
+        ) {
+            const currentDateText =
+                getDisplayedDateText();
+            if (
+                currentDateText !==
+                oldDateText
+            ) {
+
+                return currentDateText;
+            }
+            await sleep(
+                POLL_INTERVAL_MS
+            );
+        }
+        throw new Error(
+            `Date did not change from "${oldDateText}" ` +
+            `within ` +
+            `${DATE_CHANGE_TIMEOUT_MS / 1000} seconds.`
+        );
+    }
+
+
+    // ============================================================
+    // DETERMINE FILE EXTENSION
+    // ============================================================
+
+    function extensionFromContentType(
+        contentType
+    ) {
+        const type =
+            contentType.toLowerCase();
+        if (
+            type.includes('jpeg') ||
+            type.includes('jpg')
+        ) {
+            return 'jpg';
+        }
+        if (type.includes('png')) {
+            return 'png';
+        }
+        if (type.includes('webp')) {
+            return 'webp';
+        }
+        if (
+            type.includes('mp4') ||
+            type.includes('mpeg')
+        ) {
+            return 'mp4';
+        }
+        if (type.includes('quicktime')) {
+            return 'mov';
+        }
+        if (type.includes('webm')) {
+            return 'webm';
+        }
+        if (type.includes('avi')) {
+            return 'avi';
+        }
+        if (type.includes('gif')) {
+            return 'gif';
+        }
+        return 'bin';
+    }
+
+
+    // ============================================================
+    // IDENTIFY MEDIA TYPE AND ID
+    // ============================================================
+
+    function identifyMedia(url) {
+        /*
+         * Photo:
+         *
+         * /photo_<ID>/main/...
+         */
+        const photoMatch =
+            url.match(
+                /\/photo_([^/]+)\//
+            );
+        if (photoMatch) {
+            return {
+                type: 'photo',
+                id: photoMatch[1]
+            };
+        }
+
+        /*
+         * Video / attachment:
+         *
+         * /attachment_<ID>/original/...
+         */
+        const attachmentMatch =
+            url.match(
+                /\/attachment_([^/]+)\//
+            );
+        if (attachmentMatch) {
+            return {
+                type: 'attachment',
+                id: attachmentMatch[1]
+            };
+        }
+        return {
+            type: 'unknown',
+            id: null
+        };
+    }
+
+
+    // ============================================================
+    // DOWNLOAD ALL MEDIA FOR CURRENT DATE
+    // ============================================================
+
+    async function downloadCurrentDate() {
+        const displayedDateText =
+            getDisplayedDateText();
+        const formattedDate =
+            formatDate(
+                displayedDateText
+            );
+        console.log('');
+        console.log(
+            '========================================'
+        );
+        console.log(
+            `Processing ${displayedDateText}`
+        );
+        console.log(
+            `Formatted date: ${formattedDate}`
+        );
+        console.log(
+            '========================================'
+        );
+
+
+        /*
+         * Give Procare time to finish rendering
+         * the gallery.
+         */
+        await sleep(
+            GALLERY_SETTLE_MS
+        );
+        const links = [
+            ...document.querySelectorAll(
+                MEDIA_SELECTOR
+            )
+        ];
+        console.log(
+            `Found ${links.length} media item(s).`
+        );
+
+
+        /*
+         * No photos/videos on this date.
+         */
+        if (links.length === 0) {
+
+            console.log(
+                `No media found for ${formattedDate}.`
+            );
+            return {
+                date: formattedDate,
+                found: 0,
+                downloaded: 0,
+                failed: 0
+            };
+        }
+        let downloaded = 0;
+        let failed = 0;
+        const mediaSummary = [];
+
+
+        // ========================================================
+        // DOWNLOAD EACH MEDIA ITEM
+        // ========================================================
+
+        for (
+            let i = 0;
+            i < links.length;
+            i++
+        ) {
+            const link =
+                links[i];
+            const url =
+                link.href;
+            if (!url) {
+                console.warn(
+                    `Media ${i + 1} has no URL.`
+                );
+                failed++;
+                continue;
+            }
+
+
+            /*
+             * Identify whether this is a photo
+             * or attachment/video.
+             */
+            const media =
+                identifyMedia(url);
+            if (!media.id) {
+                console.warn(
+                    `Could not identify media ${i + 1}:`,
+                    url
+                );
+                failed++;
+                continue;
+            }
+            console.log('');
+            console.log(
+                `[${i + 1}/${links.length}] ` +
+                `Inspecting ${media.type} ${media.id}`
+            );
+            try {
+                /*
+                 * Fetch the media so we can determine
+                 * its actual content type.
+                 */
+                const response =
+                    await fetch(url);
+                if (!response.ok) {
+                    throw new Error(
+                        `HTTP ${response.status}`
+                    );
+                }
+                const contentType =
+                    response.headers.get(
+                        'Content-Type'
+                    ) || '';
+                const extension =
+                    extensionFromContentType(
+                        contentType
+                    );
+
+
+                /*
+                 * Construct filename.
+                 */
+                const filename =
+                    `${formattedDate}_${media.id}.${extension}`;
+                console.log(
+                    `Type: ${media.type}`
+                );
+                console.log(
+                    `Content-Type: ` +
+                    `${contentType || 'unknown'}`
+                );
+                console.log(
+                    `Filename: ${filename}`
+                );
+
+
+                /*
+                 * Convert response to Blob.
+                 */
+                const blob =
+                    await response.blob();
+
+
+                /*
+                 * Create temporary browser URL.
+                 */
+                const blobUrl =
+                    URL.createObjectURL(
+                        blob
+                    );
+
+
+                /*
+                 * Create download link.
+                 */
+                const downloadLink =
+                    document.createElement(
+                        'a'
+                    );
+                downloadLink.href =
+                    blobUrl;
+                downloadLink.download =
+                    filename;
+                document.body.appendChild(
+                    downloadLink
+                );
+                downloadLink.click();
+                downloadLink.remove();
+
+
+                /*
+                 * Clean up temporary URL later.
+                 */
+                setTimeout(() => {
+                    URL.revokeObjectURL(
+                        blobUrl
+                    );
+                }, 10000);
+                downloaded++;
+                mediaSummary.push({
+                    type: media.type,
+                    id: media.id,
+                    filename,
+                    status: 'downloaded'
+                });
+            } catch (error) {
+                failed++;
+                console.error(
+                    `FAILED: ${media.id}`,
+                    error
+                );
+                mediaSummary.push({
+                    type: media.type,
+                    id: media.id,
+                    filename: '',
+                    status: 'failed',
+                    error: String(error)
+                });
+            }
+
+            /*
+             * Brief delay between downloads.
+             */
+            await sleep(
+                DOWNLOAD_DELAY_MS
+            );
+        }
+        console.log('');
+        console.log(
+            `${formattedDate}: ` +
+            `${downloaded} downloaded, ` +
+            `${failed} failed`
+        );
+        return {
+            date: formattedDate,
+            found: links.length,
+            downloaded,
+            failed,
+            media: mediaSummary
+        };
+    }
+
+
+    // ============================================================
+    // MOVE BACK ONE DAY
+    // ============================================================
+
+    async function moveToPreviousDay() {
+        const oldDate =
+            getDisplayedDateText();
+        const arrow =
+            document.querySelector(
+                PREVIOUS_DAY_SELECTOR
+            );
+        if (!arrow) {
+            throw new Error(
+                'Could not find Procare previous-day arrow.'
+            );
+        }
+        console.log(
+            `Moving backward from ${oldDate}...`
+        );
+
+        /*
+         * Click Procare's previous-day arrow.
+         */
+        arrow.click();
+
+        /*
+         * Wait for Procare to update the visible date.
+         */
+        const newDate =
+            await waitForDateChange(
+                oldDate
+            );
+        console.log(
+            `Date changed to ${newDate}`
+        );
+
+        /*
+         * Allow gallery to refresh.
+         */
+        await sleep(
+            GALLERY_SETTLE_MS
+        );
+        return newDate;
+    }
+
+
+    // ============================================================
+    // MAIN LOOP
+    // ============================================================
+
+    console.log('');
+    console.log(
+        '########################################'
+    );
+    console.log(
+        'PROCARE AUTOMATIC MEDIA DOWNLOADER'
+    );
+    console.log(
+        '########################################'
+    );
+    console.log(
+        `Days requested: ${daysToDownload}`
+    );
+    console.log(
+        `Starting date: ${getDisplayedDateText()}`
+    );
+    const results = [];
+
+
+    // ============================================================
+    // PROCESS EACH DATE
+    // ============================================================
+
+    for (
+        let day = 0;
+        day < daysToDownload;
+        day++
+    ) {
+        console.log('');
+        console.log(
+            `DAY ${day + 1} OF ${daysToDownload}`
+        );
+
+        /*
+         * Download current date.
+         */
+        try {
+            const result =
+                await downloadCurrentDate();
+            results.push(result);
+        } catch (error) {
+            console.error(
+                'Error processing date:',
+                error
+            );
+            /*
+             * Stop rather than risk downloading media
+             * from the wrong date.
+             */
+            break;
+        }
+
+        /*
+         * Do not move backward after the final date.
+         */
+        if (
+            day ===
+            daysToDownload - 1
+        ) {
+            break;
+        }
+
+        /*
+         * Move one day backward.
+         */
+        try {
+            await moveToPreviousDay();
+        } catch (error) {
+            console.error(
+                'Could not move to previous day:',
+                error
+            );
+            break;
+        }
+    }
+
+
+    // ============================================================
+    // FINAL SUMMARY
+    // ============================================================
+
+    console.log('');
+    console.log(
+        '########################################'
+    );
+    console.log(
+        'DOWNLOAD COMPLETE'
+    );
+    console.log(
+        '########################################'
+    );
+    console.table(
+        results.map(result => ({
+            Date: result.date,
+            Found: result.found,
+            Downloaded: result.downloaded,
+            Failed: result.failed
+        }))
+    );
+    const totalFound =
+        results.reduce(
+            (sum, result) =>
+                sum + result.found,
+            0
+        );
+    const totalDownloaded =
+        results.reduce(
+            (sum, result) =>
+                sum + result.downloaded,
+            0
+        );
+    const totalFailed =
+        results.reduce(
+            (sum, result) =>
+                sum + result.failed,
+            0
+        );
+    console.log(
+        `Days processed: ${results.length}`
+    );
+    console.log(
+        `Total media found: ${totalFound}`
+    );
+    console.log(
+        `Total downloaded: ${totalDownloaded}`
+    );
+    console.log(
+        `Total failed: ${totalFailed}`
+    );
+    alert(
+        `Procare download complete.\n\n` +
+        `Days processed: ${results.length}\n` +
+        `Media found: ${totalFound}\n` +
+        `Downloaded: ${totalDownloaded}\n` +
+        `Failed: ${totalFailed}`
+    );
+})();
